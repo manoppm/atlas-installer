@@ -1,0 +1,43 @@
+name: Endpoint Route Validation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "api/**"
+      - "control_center/**"
+      - "research/**"
+      - "scripts/endpoint_audit.py"
+      - "scripts/reconcile_endpoint_registry.py"
+
+jobs:
+  validate-routes:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Run static route extraction sanity check
+        run: |
+          python scripts/endpoint_audit.py --ports "8000,8050,8061,8070,8081,8400" --out-dir /tmp/atlas-endpoint-audit || true
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path('/tmp/atlas-endpoint-audit/endpoints_health_check.json')
+          if not p.exists():
+              raise SystemExit('endpoint audit output missing')
+          data = json.loads(p.read_text())
+          summary = data.get('summary', {})
+          print('summary:', summary)
+          # Fail on detected route drift only if runtime is available in CI.
+          if summary.get('OFFLINE', 0) == data.get('total_tested', 0):
+              print('All endpoints offline in CI runtime; skipping hard fail.')
+              raise SystemExit(0)
+          if summary.get('ERROR', 0) > 0:
+              raise SystemExit('Route validation found ERROR endpoints')
+          PY

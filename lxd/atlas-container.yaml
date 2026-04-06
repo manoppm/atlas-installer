@@ -1,0 +1,24 @@
+# LXD Container Profile for ATLAS Testing
+name: atlas-test
+description: ATLAS Trading Platform Test Container
+
+config:
+  boot.autostart: "true"
+  boot.autostart.delay: 5
+  linux.kernel.modules: overlay,aufs
+  security.privileged: "false"
+  security.nesting: "false"
+  
+devices:
+  root:
+    path: /
+    pool: default
+    type: disk
+  eth0:
+    name: eth0
+    network: lxdbr0
+    type: nic
+
+# Launch with:
+# lxc launch ubuntu:22.04 atlas-test -p atlas-test
+# lxc exec atlas-test -- bash -c "apt-get update && apt-get install -y curl && curl https://raw.githubusercontent.com/anomalyco/atlas-installer/main/install_atlas.sh | sudo bash"

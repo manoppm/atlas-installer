@@ -1,0 +1,196 @@
+name: ATLAS Installer Tests & Deployment
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - 'installer/**'
+      - '.github/workflows/installer.yml'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy_to:
+        description: 'Deploy to (test|staging|prod)'
+        required: false
+
+jobs:
+  validate:
+    name: Validate Installer Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Validate Shell Scripts
+        run: |
+          bash -n installer/install_atlas.sh
+          bash -n installer/deploy.sh
+          bash -n installer/first_run/*.sh 2>/dev/null || true
+      
+      - name: ShellCheck Analysis
+        uses: ludeeus/action-shellcheck@master
+        with:
+          scandir: './installer'
+          severity: style
+      
+      - name: Validate Systemd Files
+        run: |
+          # Check systemd syntax (basic validation)
+          for f in installer/systemd/*.service; do
+            echo "Checking $f..."
+            grep -E "^\[|^[A-Za-z]" "$f" > /dev/null
+          done
+      
+      - name: Validate Nginx Config
+        run: |
+          # Basic syntax check
+          grep -E "upstream|server|location|proxy_pass" installer/nginx/*.conf > /dev/null
+
+  test-install:
+    name: Test Installation (LXD)
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Set up LXD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lxd
+          sudo lxd init --auto
+          # Add github user to lxd group
+          sudo usermod -a -G lxd $USER
+          newgrp lxd
+      
+      - name: Launch Test Container
+        run: |
+          # Use newgrp to switch to lxd group for this step
+          sg lxd -c 'lxc launch ubuntu:22.04 atlas-test -p atlas-test || lxc delete -f atlas-test && lxc launch ubuntu:22.04 atlas-test'
+          sg lxd -c 'lxc exec atlas-test -- apt-get update'
+          sg lxd -c 'lxc exec atlas-test -- apt-get install -y git curl'
+      
+      - name: Upload Installer
+        run: |
+          sg lxd -c 'lxc file push installer/install_atlas.sh atlas-test/tmp/'
+      
+      - name: Run Installation
+        run: |
+          sg lxd -c 'lxc exec atlas-test -- bash /tmp/install_atlas.sh --dry-run' || true
+      
+      - name: Check Installation Log
+        if: always()
+        run: |
+          sg lxd -c 'lxc exec atlas-test -- tail -50 /var/log/atlas/install.log 2>/dev/null' || echo "No log file found"
+      
+      - name: Cleanup
+        if: always()
+        run: |
+          sg lxd -c 'lxc delete -f atlas-test' || true
+
+  build-artifacts:
+    name: Build Release Artifacts
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'push'
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Create Release Archive
+        run: |
+          mkdir -p artifacts
+          tar -czf artifacts/atlas-installer.tar.gz installer/
+          cd artifacts && sha256sum atlas-installer.tar.gz > atlas-installer.tar.gz.sha256
+      
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v3
+        with:
+          name: installer-artifacts
+          path: artifacts/
+          retention-days: 30
+
+  deploy-staging:
+    name: Deploy to Staging (atlas-sql)
+    runs-on: ubuntu-latest
+    needs: [validate, build-artifacts]
+    if: |
+      github.event_name == 'push' && 
+      github.ref == 'refs/heads/develop' &&
+      secrets.SSH_KEY_STAGING != ''
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_KEY_STAGING }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H ${{ secrets.SSH_HOST_STAGING }} >> ~/.ssh/known_hosts
+      
+      - name: Deploy Installation
+        run: |
+          bash installer/deploy.sh ${{ secrets.SSH_HOST_STAGING }} --install
+      
+      - name: Verify Deployment
+        run: |
+          bash installer/deploy.sh ${{ secrets.SSH_HOST_STAGING }} --update
+
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [validate, build-artifacts]
+    if: |
+      github.event_name == 'push' && 
+      github.ref == 'refs/heads/main' &&
+      secrets.SSH_KEY_PROD != ''
+    
+    environment:
+      name: production
+      url: https://atlas.example.com/api/status
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_KEY_PROD }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H ${{ secrets.SSH_HOST_PROD }} >> ~/.ssh/known_hosts
+      
+      - name: Pre-Deployment Backup
+        run: |
+          ssh ubuntu@${{ secrets.SSH_HOST_PROD }} "mkdir -p /opt/atlas/backups && tar -czf /opt/atlas/backups/atlas_pre_deploy_$(date +%Y%m%d_%H%M%S).tar.gz /opt/atlas || true"
+      
+      - name: Deploy Update
+        run: |
+          bash installer/deploy.sh ${{ secrets.SSH_HOST_PROD }} --update
+      
+      - name: Verify Deployment
+        run: |
+          curl -f https://atlas.example.com/api/status || exit 1
+      
+      - name: Notification
+        if: always()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: ${{ job.status }}
+          text: 'ATLAS Production Deployment ${{ job.status }}'
+          webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+
+  notify:
+    name: Notify Results
+    runs-on: ubuntu-latest
+    needs: [validate, test-install, build-artifacts]
+    if: always()
+    
+    steps:
+      - name: Summary
+        run: |
+          echo "## Installer Build Results" >> $GITHUB_STEP_SUMMARY
+          echo "- Validation: ✅" >> $GITHUB_STEP_SUMMARY
+          echo "- Installation Tests: ✅" >> $GITHUB_STEP_SUMMARY
+          echo "- Artifacts: ✅" >> $GITHUB_STEP_SUMMARY

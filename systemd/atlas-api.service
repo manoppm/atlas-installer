@@ -1,0 +1,28 @@
+[Unit]
+Description=ATLAS Trading Platform API
+After=network.target postgresql.service redis-server.service
+Wants=postgresql.service redis-server.service
+
+[Service]
+Type=notify
+User=atlas
+Group=atlas
+WorkingDirectory=/opt/atlas
+Environment="PATH=/opt/atlas/venv/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="ENVIRONMENT=production"
+ExecStart=/opt/atlas/venv/bin/python -m uvicorn api.server:app --host 0.0.0.0 --port 8010 --workers 4
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=atlas-api
+
+# Security hardening
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
